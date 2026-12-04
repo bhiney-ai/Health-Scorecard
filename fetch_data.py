@@ -1,4 +1,4 @@
-import csv, json, io, urllib.request, urllib.error, ssl, sys
+import csv, json, io, os, time, urllib.request, urllib.error, ssl, sys
 SSL_CTX = ssl.create_default_context()
 try:
     import certifi
@@ -124,13 +124,49 @@ def aggregate_tracker(rows, wh):
     return list(agg.values())
 
 
-errors = []
+# Google Sheets can export a sheet while its formulas are still recalculating:
+# every cell comes back as "Loading..." and the export collapses to a row or two.
+# Writing that out wipes the dashboard's data, so a fetch that looks half-loaded
+# is retried, and if it never recovers the previous file is kept.
+PLACEHOLDERS = {'Loading...', '#REF!', '#N/A', '#ERROR!', '#VALUE!'}
+MIN_SHARE = 0.5     # a new pull under half the previous row count is suspect
+RETRIES, WAIT = 3, 30
+
+def degraded(rows, prev_count):
+    head = rows[:50]
+    if any(v in PLACEHOLDERS for r in head for v in r.values()):
+        return 'placeholder values (sheet still recalculating?)'
+    if prev_count >= 100 and len(rows) < prev_count * MIN_SHARE:
+        return f'{len(rows)} rows vs {prev_count} last time'
+    return None
+
+def prev_rows(path):
+    try:
+        with open(path) as f:
+            return len(json.load(f))
+    except (OSError, ValueError):
+        return 0
+
+errors, kept = [], []
 for key, (sid, gid) in SHEETS.items():
+    path = f'data/{key}.json'
+    prev = prev_rows(path)
     try:
         print(f'Fetching {key}...', flush=True)
-        text = fetch_sheet(sid, gid)
-        rows = csv_to_json(text, keep=KEEP_COLS[key])
-        with open(f'data/{key}.json', 'w') as f:
+        for attempt in range(1, RETRIES + 1):
+            rows = csv_to_json(fetch_sheet(sid, gid), keep=KEEP_COLS[key])
+            why = degraded(rows, prev)
+            if not why:
+                break
+            print(f'  attempt {attempt}: {why}', flush=True)
+            if attempt < RETRIES:
+                time.sleep(WAIT)
+        if why:
+            # Keep yesterday's good data rather than publish a broken pull.
+            print(f'::warning::{key}: kept previous data ({prev} rows) — {why}', flush=True)
+            kept.append(key)
+            continue
+        with open(path, 'w') as f:
             json.dump(rows, f, separators=(',', ':'))
         print(f'  → {len(rows)} rows', flush=True)
     except Exception as e:
@@ -164,6 +200,9 @@ elif skipped:
 if skipped:
     print(f'\nTrackers skipped (share these "Anyone with the link can view"): '
           f'{", ".join(skipped)}', file=sys.stderr)
+
+if kept:
+    print(f'\nKept previous data for: {", ".join(kept)}', file=sys.stderr)
 
 if errors:
     print('\nFailed:', '\n'.join(errors), file=sys.stderr)
